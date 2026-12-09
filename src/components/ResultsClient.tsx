@@ -15,6 +15,8 @@ interface Props {
 }
 
 const STACK = ["hooked", "confused", "slow"] as const; // bottom → top
+type BarType = (typeof STACK)[number];
+const BUCKET_SECONDS = 3;
 const COLORS: Record<string, string> = { hooked: "#22c55e", slow: "#ef4444", confused: "#eab308" };
 
 export function ResultsClient(props: Props) {
@@ -49,23 +51,31 @@ export function ResultsClient(props: Props) {
   const maxT = reactions.reduce((m, r) => Math.max(m, r.t), 0);
   const span = Math.max(duration, maxT + 1, 1);
 
-  const { buckets, bucketSize, peak } = useMemo(() => {
-    const count = Math.min(120, Math.max(20, Math.ceil(span / 2)));
-    const size = span / count;
-    const b = Array.from({ length: count }, () => ({ hooked: 0, slow: 0, confused: 0 }));
+  // Fixed 3-second buckets. Each bar counts UNIQUE viewers per reaction type in
+  // that window, so one viewer mashing a button counts once, not ten times.
+  const { buckets, peak } = useMemo(() => {
+    const count = Math.max(1, Math.ceil(span / BUCKET_SECONDS));
+    const sets = Array.from({ length: count }, () => ({
+      hooked: new Set<number>(),
+      slow: new Set<number>(),
+      confused: new Set<number>(),
+    }));
     for (const r of reactions) {
       if (r.type === "note") continue;
-      const i = Math.min(count - 1, Math.floor(r.t / size));
-      b[i][r.type as "hooked" | "slow" | "confused"]++;
+      const i = Math.min(count - 1, Math.floor(r.t / BUCKET_SECONDS));
+      sets[i][r.type as BarType].add(r.viewer);
     }
+    const b = sets.map((x) => ({ hooked: x.hooked.size, slow: x.slow.size, confused: x.confused.size }));
     const peak = Math.max(1, ...b.map((x) => x.hooked + x.slow + x.confused));
-    return { buckets: b, bucketSize: size, peak };
+    return { buckets: b, peak };
   }, [reactions, span]);
+  const bucketSize = BUCKET_SECONDS;
 
+  // Legend: how many distinct viewers used each reaction at least once.
   const totals = useMemo(() => {
-    const t: Record<string, number> = { hooked: 0, slow: 0, confused: 0, note: 0 };
-    for (const r of reactions) t[r.type]++;
-    return t;
+    const t: Record<string, Set<number>> = { hooked: new Set(), slow: new Set(), confused: new Set(), note: new Set() };
+    for (const r of reactions) t[r.type].add(r.viewer);
+    return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, v.size])) as Record<string, number>;
   }, [reactions]);
 
   // The single worst/best moments, so the editor knows where to look first.
@@ -116,12 +126,12 @@ export function ResultsClient(props: Props) {
                 {r.label} <span className="text-zinc-500">({totals[r.type]})</span>
               </span>
             ))}
-            <span className="text-zinc-500">· {viewers} viewer{viewers === 1 ? "" : "s"}</span>
+            <span className="text-zinc-500">· {viewers} viewer{viewers === 1 ? "" : "s"} · bars = unique viewers per 3s</span>
           </div>
         </div>
 
         <div className="relative">
-          <div className="flex h-36 items-end gap-px">
+          <div className={`flex h-36 items-end ${buckets.length > 150 ? "" : "gap-px"}`}>
             {buckets.map((b, i) => {
               const total = b.hooked + b.slow + b.confused;
               const start = i * bucketSize;
@@ -130,7 +140,7 @@ export function ResultsClient(props: Props) {
                   key={i}
                   type="button"
                   onClick={() => seek(start)}
-                  title={`${formatTime(start)}–${formatTime(start + bucketSize)}  🔥${b.hooked} 😴${b.slow} 🤔${b.confused}`}
+                  title={`${formatTime(start)}–${formatTime(start + bucketSize)} (unique viewers)  🔥${b.hooked} 😴${b.slow} 🤔${b.confused}`}
                   className="group flex h-full flex-1 flex-col-reverse rounded-t-sm hover:bg-white/5"
                 >
                   {total > 0 &&
@@ -191,7 +201,9 @@ export function ResultsClient(props: Props) {
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="text-xl">{reactionMeta(s.type).emoji}</span>
                 <span className="font-mono text-lg text-zinc-100">{formatTime(s.t)}</span>
-                <span className="text-xs text-zinc-500">{s.n}×</span>
+                <span className="text-xs text-zinc-500">
+                  {s.n} viewer{s.n === 1 ? "" : "s"}
+                </span>
               </div>
             </button>
           ))}

@@ -14,6 +14,6 @@ export async function POST(req: Request) {
       { status: 400 }
     );
   }
-  const p = createProject({ title, url, ...parsed });
+  const p = await createProject({ title, url, ...parsed });
   return NextResponse.json({ id: p.id, resultsId: p.resultsId }, { status: 201 });
 }

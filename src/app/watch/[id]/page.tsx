@@ -15,7 +15,7 @@ export default function WatchPage({ params }: PageProps<"/watch/[id]">) {
 async function Watch({ params }: { params: PageProps<"/watch/[id]">["params"] }) {
   await connection();
   const { id } = await params;
-  const project = getProject(id);
+  const project = await getProject(id);
   if (!project) notFound();
   return (
     <div className="space-y-5">

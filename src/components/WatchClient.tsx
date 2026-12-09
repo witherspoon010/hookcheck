@@ -21,13 +21,12 @@ interface LoggedReaction {
   failed?: boolean;
 }
 
-function getSessionId(): string {
-  const KEY = "hookcheck:session";
-  let id = localStorage.getItem(KEY);
-  if (!id) {
-    id = crypto.randomUUID().replace(/-/g, "");
-    localStorage.setItem(KEY, id);
-  }
+/** Persistent anonymous viewer id: same browser = same viewer across visits and projects. */
+function getViewerId(): string {
+  const KEY = "hookcheck:viewerId";
+  let id = localStorage.getItem(KEY) ?? localStorage.getItem("hookcheck:session"); // migrate v1 key
+  if (!id) id = crypto.randomUUID().replace(/-/g, "");
+  localStorage.setItem(KEY, id);
   return id;
 }
 
@@ -68,7 +67,7 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
           const res = await fetch(`/api/projects/${projectId}/reactions`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type, t, sessionId: getSessionId() }),
+            body: JSON.stringify({ type, t, viewerId: getViewerId() }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Failed to save");
@@ -100,7 +99,7 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
     await fetch(`/api/reactions/${serverId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note, sessionId: getSessionId() }),
+      body: JSON.stringify({ note, viewerId: getViewerId() }),
     }).catch(() => setError("Couldn't save the note"));
   }, [active, log, noteDraft]);
 

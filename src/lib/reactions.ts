@@ -14,7 +14,8 @@ export interface Reaction {
   type: ReactionType;
   t: number;
   note: string | null;
-  createdAt: number;
+  /** Anonymous per-project viewer number (not the viewer's real id). */
+  viewer: number;
 }
 
 export const NOTE_MAX = 200;

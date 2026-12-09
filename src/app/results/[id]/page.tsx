@@ -16,8 +16,9 @@ export default function ResultsPage({ params }: PageProps<"/results/[id]">) {
 async function Results({ params }: { params: PageProps<"/results/[id]">["params"] }) {
   await connection();
   const { id } = await params;
-  const project = getProjectByResultsId(id);
+  const project = await getProjectByResultsId(id);
   if (!project) notFound();
+  const [reactions, viewers] = await Promise.all([listReactions(project.id), countViewers(project.id)]);
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-2">
@@ -34,8 +35,8 @@ async function Results({ params }: { params: PageProps<"/results/[id]">["params"
         provider={project.provider}
         videoId={project.videoId}
         videoHash={project.videoHash}
-        initialReactions={listReactions(project.id)}
-        initialViewers={countViewers(project.id)}
+        initialReactions={reactions}
+        initialViewers={viewers}
       />
     </div>
   );
