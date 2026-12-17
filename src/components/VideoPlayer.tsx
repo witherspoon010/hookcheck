@@ -16,6 +16,7 @@ interface Props {
   videoHash?: string | null;
   onReady?: (duration: number) => void;
   onPlayingChange?: (playing: boolean) => void;
+  onEnded?: () => void;
 }
 
 let ytApiPromise: Promise<void> | null = null;
@@ -46,13 +47,13 @@ type Impl = {
 };
 
 export const VideoPlayer = forwardRef<PlayerHandle, Props>(function VideoPlayer(
-  { provider, videoId, videoHash, onReady, onPlayingChange },
+  { provider, videoId, videoHash, onReady, onPlayingChange, onEnded },
   ref
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
   const implRef = useRef<Impl | null>(null);
-  const cbRef = useRef({ onReady, onPlayingChange });
-  cbRef.current = { onReady, onPlayingChange };
+  const cbRef = useRef({ onReady, onPlayingChange, onEnded });
+  cbRef.current = { onReady, onPlayingChange, onEnded };
 
   useImperativeHandle(ref, () => ({
     getCurrentTime: () => implRef.current?.getCurrentTime() ?? Promise.resolve(0),
@@ -79,8 +80,10 @@ export const VideoPlayer = forwardRef<PlayerHandle, Props>(function VideoPlayer(
           playerVars: { rel: 0, playsinline: 1, modestbranding: 1 },
           events: {
             onReady: () => cbRef.current.onReady?.(player.getDuration() || 0),
-            onStateChange: (e: YT.OnStateChangeEvent) =>
-              cbRef.current.onPlayingChange?.(e.data === window.YT.PlayerState.PLAYING),
+            onStateChange: (e: YT.OnStateChangeEvent) => {
+              cbRef.current.onPlayingChange?.(e.data === window.YT.PlayerState.PLAYING);
+              if (e.data === window.YT.PlayerState.ENDED) cbRef.current.onEnded?.();
+            },
           },
         });
         implRef.current = {
@@ -108,7 +111,10 @@ export const VideoPlayer = forwardRef<PlayerHandle, Props>(function VideoPlayer(
         player.ready().then(async () => cbRef.current.onReady?.(await player.getDuration()));
         player.on("play", () => cbRef.current.onPlayingChange?.(true));
         player.on("pause", () => cbRef.current.onPlayingChange?.(false));
-        player.on("ended", () => cbRef.current.onPlayingChange?.(false));
+        player.on("ended", () => {
+          cbRef.current.onPlayingChange?.(false);
+          cbRef.current.onEnded?.();
+        });
         implRef.current = {
           getCurrentTime: () => player.getCurrentTime(),
           getDuration: () => player.getDuration(),

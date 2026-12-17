@@ -5,7 +5,7 @@ Real-time audience feedback on video rough cuts. Paste an unlisted YouTube or Vi
 ## Storage
 
 Projects and reactions live in **Postgres**, reached through the `DATABASE_URL` environment variable.
-On Neon (and Vercel) the app uses `@neondatabase/serverless`'s HTTP driver: one HTTPS round trip per query, no connection pool to exhaust across serverless invocations. If `DATABASE_URL` points at `localhost`, it uses a normal `pg` pool instead, so you can develop against a local Postgres. All SQL is in `src/lib/db.ts`. Tables are created automatically on first request (and by `npm run db:migrate`).
+On Neon (and Vercel) the app uses `@neondatabase/serverless`'s HTTP driver: one HTTPS round trip per query, no connection pool to exhaust across serverless invocations. If `DATABASE_URL` points at `localhost`, it uses a normal `pg` pool instead, so you can develop against a local Postgres. All SQL is in `src/lib/db.ts`; the schema lives in `src/lib/schema.mjs`. Tables are created or upgraded automatically on first request after a deploy (and by `npm run db:migrate`). Every statement is idempotent (`IF NOT EXISTS`), so running it again is harmless.
 
 ## Set up Neon + Vercel
 
@@ -26,7 +26,16 @@ Requires Node.js 20.9+ (tested on Node 22).
 | `/watch/[id]` | Viewer page. 🔥 😴 🤔 💡 buttons (or keys 1–4) stamp the current playback second without pausing. An optional 1-line note can be attached to the last reaction. |
 | `/results/[resultsId]` | Player, stacked reaction timeline in 3-second buckets (green/red/yellow), biggest spikes, and a clickable notes list that seeks the video. Polls for new reactions every 5s. |
 
-**How the heatmap counts:** each browser gets a persistent anonymous `viewerId` in `localStorage`. Bars show the number of *unique viewers* who pressed each reaction in each 3-second window, so one viewer tapping 🔥 ten times counts once. Raw viewer ids never leave the server; the results API sends a per-project viewer number instead.
+## Paid viewer panels (Prolific)
+
+1. On the results page, open **Paid viewer panel** and copy the study URL into Prolific. It carries `PROLIFIC_PID`, `STUDY_ID` and `SESSION_ID` (`?pid=` also works for other panels), which are stored with the viewer's taps and progress.
+2. Optionally set a **follow-up form link** (the viewer's ids are appended, or put `{PID}` where you want it) or a **completion code**. Either is shown only after the viewer has actually played at least 90% of the video, and the code isn't in the page source before that. Panel viewers who skip ahead are told how much they missed and can jump to the first gap.
+3. Every viewer who presses play is recorded, including people who never tap: seconds watched, furthest point, pauses, skips ahead, and whether they finished. The viewer count and "x of N" figures use this.
+4. The **Viewers** table lets you exclude viewers from the timeline (their data is kept) and **Download CSV** gives one row per viewer, with a burst column (most taps within 3 seconds of video).
+
+The completion check runs in the browser and the server re-checks the numbers, but a determined viewer could still fake them. Treat it as a filter for honest-but-lazy viewers, not as security.
+
+**How the heatmap counts:** each browser gets a persistent anonymous `viewerId` in `localStorage`. Bars show the number of *unique viewers* who pressed each reaction in each 3-second window, so one viewer tapping 🔥 ten times counts once. Excluded viewers are left out. Raw viewer ids never leave the server; the results API sends a per-project viewer number instead.
 
 **Deliberate deviation from the spec:** the results URL uses a separate 24-char secret id, not the viewer id. With a shared id, any viewer could swap `/watch/` for `/results/` and read everyone's notes.
 
