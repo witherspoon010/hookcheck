@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
-import { countViewers, getProjectByResultsId, listReactions } from "@/lib/db";
+import { getProjectByResultsId, getResults } from "@/lib/db";
 import { ResultsClient } from "@/components/ResultsClient";
 
 export default function ResultsPage({ params }: PageProps<"/results/[id]">) {
@@ -18,7 +18,7 @@ async function Results({ params }: { params: PageProps<"/results/[id]">["params"
   const { id } = await params;
   const project = await getProjectByResultsId(id);
   if (!project) notFound();
-  const [reactions, viewers] = await Promise.all([listReactions(project.id), countViewers(project.id)]);
+  const { reactions, viewers } = await getResults(project.id);
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-2">
@@ -31,7 +31,10 @@ async function Results({ params }: { params: PageProps<"/results/[id]">["params"
         </Link>
       </div>
       <ResultsClient
+        projectId={project.id}
         resultsId={project.resultsId}
+        followupUrl={project.followupUrl}
+        completionCode={project.completionCode}
         provider={project.provider}
         videoId={project.videoId}
         videoHash={project.videoHash}

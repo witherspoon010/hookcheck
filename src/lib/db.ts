@@ -3,6 +3,8 @@ import { neon } from "@neondatabase/serverless";
 import { customAlphabet } from "nanoid";
 import type { Provider } from "./video";
 import type { Reaction } from "./reactions";
+import type { ViewerSummary } from "./viewers";
+import { SCHEMA } from "./schema.mjs";
 
 /**
  * Postgres via DATABASE_URL.
@@ -42,30 +44,6 @@ async function q<T = Record<string, unknown>>(text: string, params?: unknown[]):
 }
 
 // Idempotent; runs once per server instance. Also available as `npm run db:migrate`.
-export const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS projects (
-     id          TEXT PRIMARY KEY,
-     results_id  TEXT NOT NULL UNIQUE,
-     title       TEXT NOT NULL,
-     url         TEXT NOT NULL,
-     provider    TEXT NOT NULL,
-     video_id    TEXT NOT NULL,
-     video_hash  TEXT,
-     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-   )`,
-  `CREATE TABLE IF NOT EXISTS reactions (
-     id          SERIAL PRIMARY KEY,
-     project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-     type        TEXT NOT NULL,
-     t           DOUBLE PRECISION NOT NULL,
-     note        TEXT,
-     viewer_id   TEXT NOT NULL,
-     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-   )`,
-  `CREATE INDEX IF NOT EXISTS reactions_project_t ON reactions(project_id, t)`,
-  `CREATE INDEX IF NOT EXISTS reactions_viewer ON reactions(project_id, viewer_id, created_at)`,
-];
-
 async function ensureSchema(query: Query) {
   for (const stmt of SCHEMA) await query(stmt);
 }
@@ -81,10 +59,15 @@ export interface Project {
   provider: Provider;
   videoId: string;
   videoHash: string | null;
+  /** Paid panels: where viewers go after finishing (follow-up form). */
+  followupUrl: string | null;
+  /** Paid panels: Prolific completion code shown after finishing (when no follow-up form). */
+  completionCode: string | null;
 }
 
 const projectCols = `id, results_id AS "resultsId", title, url, provider,
-  video_id AS "videoId", video_hash AS "videoHash"`;
+  video_id AS "videoId", video_hash AS "videoHash",
+  followup_url AS "followupUrl", completion_code AS "completionCode"`;
 
 export async function createProject(input: {
   title: string;
@@ -144,24 +127,182 @@ export async function setReactionNote(id: number, viewerId: string, note: string
   return rows.length > 0;
 }
 
-/**
- * Reactions for the results page. Raw viewer ids are never sent to the client
- * (they'd let the results-link holder edit viewers' notes); each viewer becomes
- * a small integer instead, which is all the unique-viewer counting needs.
- */
-export async function listReactions(projectId: string): Promise<Reaction[]> {
-  return q<Reaction>(
-    `SELECT id, type, t, note,
-            (DENSE_RANK() OVER (ORDER BY viewer_id))::int AS viewer
-     FROM reactions WHERE project_id = $1 ORDER BY t ASC, id ASC`,
-    [projectId]
+export async function setPanelSettings(
+  projectId: string,
+  settings: { followupUrl: string | null; completionCode: string | null }
+) {
+  await q(`UPDATE projects SET followup_url = $2, completion_code = $3 WHERE id = $1`, [
+    projectId,
+    settings.followupUrl,
+    settings.completionCode,
+  ]);
+}
+
+export interface ViewerIdentity {
+  participantId?: string | null;
+  studyId?: string | null;
+  sessionId?: string | null;
+}
+
+/** Make sure a viewer row exists (called on every tap), and record their panel ids if we have them. */
+export async function touchViewer(projectId: string, viewerId: string, ids: ViewerIdentity) {
+  await q(
+    `INSERT INTO viewers (project_id, viewer_id, participant_id, study_id, session_id)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (project_id, viewer_id) DO UPDATE SET
+       participant_id = COALESCE(EXCLUDED.participant_id, viewers.participant_id),
+       study_id       = COALESCE(EXCLUDED.study_id, viewers.study_id),
+       session_id     = COALESCE(EXCLUDED.session_id, viewers.session_id),
+       last_seen_at   = now()`,
+    [projectId, viewerId, ids.participantId ?? null, ids.studyId ?? null, ids.sessionId ?? null]
   );
 }
 
-export async function countViewers(projectId: string): Promise<number> {
-  const rows = await q<{ n: number }>(
-    `SELECT COUNT(DISTINCT viewer_id)::int AS n FROM reactions WHERE project_id = $1`,
+/**
+ * Watch-progress heartbeat. Counters are cumulative on the client, so we keep the
+ * maximum ever reported (a reload or an out-of-order beacon can't lower them).
+ * Returns whether the viewer has completed the video.
+ */
+export async function recordProgress(
+  projectId: string,
+  viewerId: string,
+  ids: ViewerIdentity,
+  p: { duration: number; watchedSeconds: number; furthest: number; pauses: number; skips: number; completed: boolean }
+): Promise<boolean> {
+  const rows = await q<{ completed: boolean }>(
+    `INSERT INTO viewers (project_id, viewer_id, participant_id, study_id, session_id,
+                          duration, watched_seconds, furthest_t, pauses, skips, completed_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11::boolean THEN now() END)
+     ON CONFLICT (project_id, viewer_id) DO UPDATE SET
+       participant_id  = COALESCE(EXCLUDED.participant_id, viewers.participant_id),
+       study_id        = COALESCE(EXCLUDED.study_id, viewers.study_id),
+       session_id      = COALESCE(EXCLUDED.session_id, viewers.session_id),
+       duration        = GREATEST(viewers.duration, EXCLUDED.duration),
+       watched_seconds = GREATEST(viewers.watched_seconds, EXCLUDED.watched_seconds),
+       furthest_t      = GREATEST(viewers.furthest_t, EXCLUDED.furthest_t),
+       pauses          = GREATEST(viewers.pauses, EXCLUDED.pauses),
+       skips           = GREATEST(viewers.skips, EXCLUDED.skips),
+       completed_at    = COALESCE(viewers.completed_at, EXCLUDED.completed_at),
+       last_seen_at    = now()
+     RETURNING completed_at IS NOT NULL AS completed`,
+    [
+      projectId,
+      viewerId,
+      ids.participantId ?? null,
+      ids.studyId ?? null,
+      ids.sessionId ?? null,
+      p.duration,
+      p.watchedSeconds,
+      p.furthest,
+      p.pauses,
+      p.skips,
+      p.completed,
+    ]
+  );
+  return rows[0].completed;
+}
+
+type RawViewer = Omit<ViewerSummary, "viewer" | "maxTapsIn3s"> & { viewerId: string };
+type RawReaction = Omit<Reaction, "viewer"> & { viewerId: string };
+
+/**
+ * Everything the results page needs. Raw viewer ids never leave the server (they'd let
+ * the results-link holder edit viewers' notes); each viewer becomes a stable small number,
+ * assigned in order of first appearance, which is all unique-viewer counting needs.
+ * Excluded viewers are included and flagged; the client leaves them out of the heatmap.
+ */
+export async function getResults(projectId: string): Promise<{ reactions: Reaction[]; viewers: ViewerSummary[] }> {
+  // Reactions first: any viewer in this snapshot of reactions is then guaranteed to be in the viewer list.
+  const rawReactions = await q<RawReaction>(
+    `SELECT id, type, t, note, viewer_id AS "viewerId"
+     FROM reactions WHERE project_id = $1 ORDER BY t ASC, id ASC`,
     [projectId]
   );
-  return rows[0].n;
+  const rawViewers = await q<RawViewer>(
+      `WITH ids AS (
+         SELECT viewer_id FROM viewers WHERE project_id = $1
+         UNION
+         SELECT viewer_id FROM reactions WHERE project_id = $1
+       ), taps AS (
+         SELECT viewer_id,
+                COUNT(*)::int AS taps,
+                COUNT(*) FILTER (WHERE type = 'hooked')::int AS hooked,
+                COUNT(*) FILTER (WHERE type = 'slow')::int AS slow,
+                COUNT(*) FILTER (WHERE type = 'confused')::int AS confused,
+                COUNT(*) FILTER (WHERE type = 'note')::int AS note,
+                MIN(created_at) AS first_tap,
+                MAX(created_at) AS last_tap
+         FROM reactions WHERE project_id = $1 GROUP BY viewer_id
+       )
+       SELECT ids.viewer_id AS "viewerId",
+              v.participant_id AS "participantId", v.study_id AS "studyId", v.session_id AS "sessionId",
+              LEAST(v.first_seen_at, t.first_tap) AS "firstSeen",
+              GREATEST(v.last_seen_at, t.last_tap) AS "lastSeen",
+              v.duration,
+              COALESCE(v.watched_seconds, 0) AS "watchedSeconds",
+              COALESCE(v.furthest_t, 0) AS furthest,
+              COALESCE(v.pauses, 0) AS pauses,
+              COALESCE(v.skips, 0) AS skips,
+              (v.completed_at IS NOT NULL) AS completed,
+              COALESCE(v.excluded, false) AS excluded,
+              COALESCE(t.taps, 0) AS taps, COALESCE(t.hooked, 0) AS hooked, COALESCE(t.slow, 0) AS slow,
+              COALESCE(t.confused, 0) AS confused, COALESCE(t.note, 0) AS note
+       FROM ids
+       LEFT JOIN viewers v ON v.project_id = $1 AND v.viewer_id = ids.viewer_id
+       LEFT JOIN taps t ON t.viewer_id = ids.viewer_id
+       ORDER BY "firstSeen" ASC, ids.viewer_id ASC`,
+    [projectId]
+  );
+
+  const number = new Map(rawViewers.map((v, i) => [v.viewerId, i + 1]));
+  const reactions: Reaction[] = rawReactions.flatMap(({ viewerId, ...r }) => {
+    const viewer = number.get(viewerId);
+    return viewer ? [{ ...r, viewer }] : [];
+  });
+
+  // Burst check: most taps by one viewer inside any 3-second stretch of video.
+  const times = new Map<number, number[]>();
+  for (const r of reactions) (times.get(r.viewer) ?? times.set(r.viewer, []).get(r.viewer)!).push(r.t);
+  const maxIn3s = (ts: number[] = []) => {
+    let best = 0;
+    for (let i = 0, j = 0; i < ts.length; i++) {
+      while (ts[i] - ts[j] >= 3) j++;
+      best = Math.max(best, i - j + 1);
+    }
+    return best;
+  };
+
+  const viewers: ViewerSummary[] = rawViewers.map((raw, i) => {
+    const v: Partial<RawViewer> = { ...raw };
+    delete v.viewerId; // never send raw ids to the client
+    return {
+      ...(v as Omit<RawViewer, "viewerId">),
+      viewer: i + 1,
+      firstSeen: new Date(raw.firstSeen).toISOString(),
+      lastSeen: new Date(raw.lastSeen).toISOString(),
+      maxTapsIn3s: maxIn3s(times.get(i + 1)),
+    };
+  });
+  return { reactions, viewers };
+}
+
+/** Exclude or re-include a viewer, addressed by their results-page number. */
+export async function setViewerExcluded(projectId: string, viewerNumber: number, excluded: boolean): Promise<boolean> {
+  const rows = await q<{ viewerId: string }>(
+    `WITH ids AS (
+       SELECT viewer_id, first_seen_at AS seen FROM viewers WHERE project_id = $1
+       UNION ALL
+       SELECT viewer_id, created_at FROM reactions WHERE project_id = $1
+     )
+     SELECT viewer_id AS "viewerId" FROM ids GROUP BY viewer_id
+     ORDER BY MIN(seen) ASC, viewer_id ASC OFFSET $2 LIMIT 1`,
+    [projectId, viewerNumber - 1]
+  );
+  if (!rows[0]) return false;
+  await q(
+    `INSERT INTO viewers (project_id, viewer_id, excluded) VALUES ($1, $2, $3)
+     ON CONFLICT (project_id, viewer_id) DO UPDATE SET excluded = EXCLUDED.excluded`,
+    [projectId, rows[0].viewerId, excluded]
+  );
+  return true;
 }

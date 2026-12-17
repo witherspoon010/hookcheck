@@ -4,14 +4,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { VideoPlayer, type PlayerHandle } from "./VideoPlayer";
 import { REACTIONS, reactionMeta, type Reaction } from "@/lib/reactions";
 import { formatTime, type Provider } from "@/lib/video";
+import type { ViewerSummary } from "@/lib/viewers";
+import { PanelSettings, ViewerTable } from "./PanelTools";
 
 interface Props {
+  projectId: string;
   resultsId: string;
+  followupUrl: string | null;
+  completionCode: string | null;
   provider: Provider;
   videoId: string;
   videoHash: string | null;
   initialReactions: Reaction[];
-  initialViewers: number;
+  initialViewers: ViewerSummary[];
 }
 
 const STACK = ["hooked", "confused", "slow"] as const; // bottom → top
@@ -19,10 +24,42 @@ type BarType = (typeof STACK)[number];
 const BUCKET_SECONDS = 3;
 const COLORS: Record<string, string> = { hooked: "#22c55e", slow: "#ef4444", confused: "#eab308" };
 
+function without(p: Record<number, boolean>, key: number) {
+  const next = { ...p };
+  delete next[key];
+  return next;
+}
+
 export function ResultsClient(props: Props) {
   const player = useRef<PlayerHandle>(null);
-  const [reactions, setReactions] = useState(props.initialReactions);
-  const [viewers, setViewers] = useState(props.initialViewers);
+  const [allReactions, setReactions] = useState(props.initialReactions);
+  const [viewerList, setViewerList] = useState(props.initialViewers);
+  // Optimistic exclude toggles, so the timeline reacts before the next poll.
+  const [pendingExclude, setPendingExclude] = useState<Record<number, boolean>>({});
+  const viewerRows = useMemo(
+    () => viewerList.map((v) => (v.viewer in pendingExclude ? { ...v, excluded: pendingExclude[v.viewer] } : v)),
+    [viewerList, pendingExclude]
+  );
+  const excludedSet = useMemo(() => new Set(viewerRows.filter((v) => v.excluded).map((v) => v.viewer)), [viewerRows]);
+  const reactions = useMemo(() => allReactions.filter((r) => !excludedSet.has(r.viewer)), [allReactions, excludedSet]);
+  // Everyone who started watching or tapped, minus exclusions. Non-tappers count too.
+  const viewers = viewerRows.length - excludedSet.size;
+  const finished = viewerRows.filter((v) => v.completed && !v.excluded).length;
+
+  const toggleExclude = async (viewer: number, excluded: boolean) => {
+    setPendingExclude((p) => ({ ...p, [viewer]: excluded }));
+    const res = await fetch(`/api/results/${props.resultsId}/viewers`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ viewer, excluded }),
+    }).catch(() => null);
+    if (!res?.ok) {
+      setPendingExclude((p) => without(p, viewer));
+      return;
+    }
+    setViewerList((l) => l.map((v) => (v.viewer === viewer ? { ...v, excluded } : v)));
+    setPendingExclude((p) => without(p, viewer));
+  };
   const [duration, setDuration] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [now, setNow] = useState(0);
@@ -35,7 +72,7 @@ export function ResultsClient(props: Props) {
       if (!res?.ok) return;
       const data = await res.json();
       setReactions(data.reactions);
-      setViewers(data.viewers);
+      setViewerList(data.viewers);
     };
     const id = setInterval(tick, 5000);
     return () => clearInterval(id);
@@ -126,7 +163,11 @@ export function ResultsClient(props: Props) {
                 {r.label} <span className="text-zinc-500">({totals[r.type]})</span>
               </span>
             ))}
-            <span className="text-zinc-500">· {viewers} viewer{viewers === 1 ? "" : "s"} · bars = unique viewers per 3s</span>
+            <span className="text-zinc-500">
+              · {viewers} viewer{viewers === 1 ? "" : "s"}
+              {finished > 0 ? ` (${finished} finished)` : ""}
+              {excludedSet.size > 0 ? `, ${excludedSet.size} excluded` : ""} · bars = unique viewers per 3s
+            </span>
           </div>
         </div>
 
@@ -202,7 +243,7 @@ export function ResultsClient(props: Props) {
                 <span className="text-xl">{reactionMeta(s.type).emoji}</span>
                 <span className="font-mono text-lg text-zinc-100">{formatTime(s.t)}</span>
                 <span className="text-xs text-zinc-500">
-                  {s.n} viewer{s.n === 1 ? "" : "s"}
+                  {s.n} of {viewers} viewer{viewers === 1 ? "" : "s"}
                 </span>
               </div>
             </button>
@@ -239,6 +280,15 @@ export function ResultsClient(props: Props) {
           </ul>
         )}
       </section>
+
+      <ViewerTable resultsId={props.resultsId} viewers={viewerRows} onToggle={toggleExclude} />
+
+      <PanelSettings
+        projectId={props.projectId}
+        resultsId={props.resultsId}
+        followupUrl={props.followupUrl}
+        completionCode={props.completionCode}
+      />
     </div>
   );
 }

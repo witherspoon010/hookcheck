@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { VideoPlayer, type PlayerHandle } from "./VideoPlayer";
 import { NOTE_MAX, REACTIONS, reactionMeta, type ReactionType } from "@/lib/reactions";
 import { formatTime, type Provider } from "@/lib/video";
+import { COMPLETION_SHARE, PARTICIPANT_ID_RE } from "@/lib/viewers";
 
 interface Props {
   projectId: string;
@@ -20,6 +21,91 @@ interface LoggedReaction {
   note?: string;
   failed?: boolean;
 }
+
+interface PanelIds {
+  participantId: string | null;
+  studyId: string | null;
+  sessionId: string | null;
+}
+
+/**
+ * Paid-panel ids from the link, e.g. Prolific's
+ * ?PROLIFIC_PID={{%PROLIFIC_PID%}}&STUDY_ID={{%STUDY_ID%}}&SESSION_ID={{%SESSION_ID%}}.
+ * `?pid=` works for panels other than Prolific. Missing or malformed values are null.
+ */
+function readPanelIds(): PanelIds {
+  const p = new URLSearchParams(window.location.search);
+  const pick = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = p.get(k)?.trim();
+      if (v && PARTICIPANT_ID_RE.test(v)) return v;
+    }
+    return null;
+  };
+  return {
+    participantId: pick("PROLIFIC_PID", "pid", "participant"),
+    studyId: pick("STUDY_ID"),
+    sessionId: pick("SESSION_ID"),
+  };
+}
+
+/** Watch progress, kept in localStorage so a reload doesn't lose it. */
+interface Progress {
+  covered: Set<number>; // whole seconds of video actually played
+  furthest: number;
+  pauses: number;
+  skips: number; // forward jumps of more than a couple of seconds
+  duration: number;
+}
+
+function loadProgress(projectId: string): Progress {
+  try {
+    const raw = JSON.parse(localStorage.getItem(`hookcheck:progress:${projectId}`) ?? "null");
+    if (raw && Array.isArray(raw.covered))
+      return {
+        covered: new Set(raw.covered.filter((n: unknown) => Number.isInteger(n))),
+        furthest: Number(raw.furthest) || 0,
+        pauses: Number(raw.pauses) || 0,
+        skips: Number(raw.skips) || 0,
+        duration: Number(raw.duration) || 0,
+      };
+  } catch {}
+  return { covered: new Set(), furthest: 0, pauses: 0, skips: 0, duration: 0 };
+}
+
+function saveProgress(projectId: string, p: Progress) {
+  try {
+    localStorage.setItem(
+      `hookcheck:progress:${projectId}`,
+      JSON.stringify({ ...p, covered: [...p.covered] })
+    );
+  } catch {}
+}
+
+/** Follow-up form link with the viewer's panel ids filled in or appended. */
+function buildFollowupUrl(url: string, ids: PanelIds): string {
+  const fill = (s: string) =>
+    s
+      .replaceAll("{PID}", encodeURIComponent(ids.participantId ?? ""))
+      .replaceAll("{STUDY_ID}", encodeURIComponent(ids.studyId ?? ""))
+      .replaceAll("{SESSION_ID}", encodeURIComponent(ids.sessionId ?? ""));
+  if (url.includes("{PID}")) return fill(url);
+  try {
+    const u = new URL(url);
+    if (ids.participantId && !u.searchParams.has("PROLIFIC_PID")) u.searchParams.set("PROLIFIC_PID", ids.participantId);
+    if (ids.studyId && !u.searchParams.has("STUDY_ID")) u.searchParams.set("STUDY_ID", ids.studyId);
+    if (ids.sessionId && !u.searchParams.has("SESSION_ID")) u.searchParams.set("SESSION_ID", ids.sessionId);
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+type EndState =
+  | { kind: "none" }
+  | { kind: "missed"; share: number; firstGap: number }
+  | { kind: "done"; followupUrl: string | null; completionCode: string | null }
+  | { kind: "error" };
 
 /** Persistent anonymous viewer id: same browser = same viewer across visits and projects. */
 function getViewerId(): string {
@@ -44,6 +130,140 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
   const pending = useRef(new Map<string, Promise<number | undefined>>());
   const [focusNoteFor, setFocusNoteFor] = useState<string | null>(null);
 
+  // ---- Paid-panel identity and watch progress --------------------------------
+  const ids = useRef<PanelIds>({ participantId: null, studyId: null, sessionId: null });
+  const [panelIds, setPanelIds] = useState<PanelIds>({ participantId: null, studyId: null, sessionId: null });
+  const progress = useRef<Progress | null>(null);
+  const lastT = useRef<number | null>(null);
+  const ended = useRef(false);
+  const completing = useRef(false);
+  const [end, setEnd] = useState<EndState>({ kind: "none" });
+
+  useEffect(() => {
+    ids.current = readPanelIds();
+    setPanelIds(ids.current);
+    progress.current = loadProgress(projectId);
+  }, [projectId]);
+
+  const progressBody = useCallback(
+    (completed: boolean) => {
+      const p = progress.current!;
+      return JSON.stringify({
+        viewerId: getViewerId(),
+        ...ids.current,
+        duration: p.duration,
+        watchedSeconds: p.covered.size,
+        furthest: p.furthest,
+        pauses: p.pauses,
+        skips: p.skips,
+        completed,
+      });
+    },
+    []
+  );
+
+  const sendProgress = useCallback(
+    async (completed = false) => {
+      if (!progress.current || progress.current.covered.size === 0) return null; // never started watching
+      saveProgress(projectId, progress.current);
+      const res = await fetch(`/api/projects/${projectId}/progress`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: progressBody(completed),
+        keepalive: true,
+      });
+      if (!res.ok) throw new Error("Couldn't save progress");
+      return (await res.json()) as { completed: boolean; followupUrl?: string | null; completionCode?: string | null };
+    },
+    [projectId, progressBody]
+  );
+
+  /** Called whenever the viewer might have finished: show the end card, or tell them what they missed. */
+  const checkEnd = useCallback(async () => {
+    const p = progress.current;
+    if (!p || !p.duration || completing.current) return;
+    const total = Math.max(1, Math.floor(p.duration));
+    const share = Math.min(1, p.covered.size / total);
+    const atEnd = ended.current || p.furthest >= p.duration - 5;
+    if (!atEnd) return;
+    if (share < COMPLETION_SHARE) {
+      if (!ended.current) return;
+      let firstGap = 0;
+      while (p.covered.has(firstGap) && firstGap < total) firstGap++;
+      setEnd({ kind: "missed", share, firstGap });
+      return;
+    }
+    completing.current = true;
+    try {
+      const data = await sendProgress(true);
+      if (data?.completed)
+        setEnd({ kind: "done", followupUrl: data.followupUrl ?? null, completionCode: data.completionCode ?? null });
+      else completing.current = false;
+    } catch {
+      completing.current = false;
+      setEnd({ kind: "error" });
+    }
+  }, [sendProgress]);
+
+  // Sample the playhead twice a second while playing: which seconds were watched,
+  // how far they got, and whether they jumped ahead.
+  useEffect(() => {
+    if (!playing) {
+      lastT.current = null;
+      return;
+    }
+    ended.current = false;
+    const sample = setInterval(async () => {
+      const p = progress.current;
+      const pl = player.current;
+      if (!p || !pl) return;
+      const t = await pl.getCurrentTime();
+      if (!p.duration) p.duration = (await pl.getDuration()) || 0;
+      if (lastT.current !== null && t - lastT.current > 2.5) p.skips++;
+      lastT.current = t;
+      p.covered.add(Math.floor(t));
+      p.furthest = Math.max(p.furthest, t);
+      checkEnd();
+    }, 500);
+    const beat = setInterval(() => sendProgress().catch(() => {}), 10_000);
+    return () => {
+      clearInterval(sample);
+      clearInterval(beat);
+    };
+  }, [playing, sendProgress, checkEnd]);
+
+  // Last-gasp save when the tab is hidden or closed.
+  useEffect(() => {
+    const flush = () => {
+      if (document.visibilityState === "visible" || !progress.current?.covered.size) return;
+      saveProgress(projectId, progress.current);
+      navigator.sendBeacon?.(`/api/projects/${projectId}/progress`, progressBody(false));
+    };
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      document.removeEventListener("visibilitychange", flush);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, [projectId, progressBody]);
+
+  const onPlayingChange = useCallback(
+    async (p: boolean) => {
+      setPlaying(p);
+      if (p) {
+        setHasPlayed(true);
+        setEnd((e) => (e.kind === "missed" || e.kind === "error" ? { kind: "none" } : e));
+        return;
+      }
+      // Count real pauses, not the stop at the end of the video.
+      const pr = progress.current;
+      const t = (await player.current?.getCurrentTime()) ?? 0;
+      if (pr && pr.covered.size > 0 && !ended.current && (!pr.duration || t < pr.duration - 1)) pr.pauses++;
+      sendProgress().catch(() => {});
+    },
+    [sendProgress]
+  );
+
   // Focus after the input has re-rendered as enabled (focusing a disabled input is a no-op).
   useLayoutEffect(() => {
     if (focusNoteFor && focusNoteFor === active) noteInput.current?.focus();
@@ -67,7 +287,7 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
           const res = await fetch(`/api/projects/${projectId}/reactions`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type, t, viewerId: getViewerId() }),
+            body: JSON.stringify({ type, t, viewerId: getViewerId(), ...ids.current }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Failed to save");
@@ -128,10 +348,22 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
         provider={provider}
         videoId={videoId}
         videoHash={videoHash}
-        onPlayingChange={(p) => {
-          setPlaying(p);
-          if (p) setHasPlayed(true);
+        onReady={(d) => {
+          if (progress.current && d) progress.current.duration = d;
         }}
+        onPlayingChange={onPlayingChange}
+        onEnded={() => {
+          ended.current = true;
+          checkEnd();
+        }}
+      />
+
+      <EndCard
+        end={end}
+        isPanel={!!panelIds.participantId}
+        ids={panelIds}
+        onJump={(t) => player.current?.seekTo(t)}
+        onRetry={() => checkEnd()}
       />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -220,6 +452,94 @@ export function WatchClient({ projectId, provider, videoId, videoHash }: Props) 
             ))}
           </ul>
         </div>
+      )}
+    </div>
+  );
+}
+
+function EndCard({
+  end,
+  isPanel,
+  ids,
+  onJump,
+  onRetry,
+}: {
+  end: EndState;
+  isPanel: boolean;
+  ids: PanelIds;
+  onJump: (t: number) => void;
+  onRetry: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  if (end.kind === "none") return null;
+
+  if (end.kind === "error")
+    return (
+      <div className="rounded-2xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-200">
+        We couldn&apos;t confirm that you finished. Check your connection, then{" "}
+        <button type="button" onClick={onRetry} className="underline">
+          try again
+        </button>
+        .
+      </div>
+    );
+
+  if (end.kind === "missed") {
+    // Only paid viewers are held to the "watch it all" rule; everyone else just sees nothing.
+    if (!isPanel) return null;
+    return (
+      <div className="rounded-2xl border border-yellow-500/40 bg-yellow-500/10 p-4 text-sm text-yellow-100">
+        <p className="font-semibold">Almost there: you&apos;ve watched {Math.round(end.share * 100)}% of the video.</p>
+        <p className="mt-1 text-yellow-100/80">Please watch the parts you skipped to finish and get your completion code.</p>
+        <button
+          type="button"
+          onClick={() => onJump(end.firstGap)}
+          className="mt-3 rounded-lg bg-yellow-400/20 px-3 py-1.5 font-medium hover:bg-yellow-400/30"
+        >
+          Jump to the first part you missed ({formatTime(end.firstGap)})
+        </button>
+      </div>
+    );
+  }
+
+  const { followupUrl, completionCode } = end;
+  return (
+    <div className="rounded-2xl border border-green-500/40 bg-green-500/10 p-5 text-zinc-100">
+      <p className="text-lg font-semibold">Thanks for watching!</p>
+      {followupUrl ? (
+        <>
+          <p className="mt-1 text-sm text-zinc-300">One last step: a few short questions about the video.</p>
+          <a
+            href={buildFollowupUrl(followupUrl, ids)}
+            className="mt-3 inline-block rounded-xl bg-green-500 px-4 py-2 font-semibold text-black hover:bg-green-400"
+          >
+            Continue to the questions →
+          </a>
+        </>
+      ) : completionCode ? (
+        <>
+          <p className="mt-1 text-sm text-zinc-300">Your completion code:</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="rounded-lg bg-black/40 px-3 py-2 font-mono text-lg tracking-wider">{completionCode}</code>
+            <button
+              type="button"
+              onClick={() => navigator.clipboard?.writeText(completionCode).then(() => setCopied(true))}
+              className="rounded-lg bg-white/10 px-3 py-2 text-sm hover:bg-white/20"
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+            {isPanel && (
+              <a
+                href={`https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(completionCode)}`}
+                className="rounded-lg bg-green-500 px-3 py-2 text-sm font-semibold text-black hover:bg-green-400"
+              >
+                Return to Prolific →
+              </a>
+            )}
+          </div>
+        </>
+      ) : (
+        <p className="mt-1 text-sm text-zinc-300">Your reactions are saved. You can close this tab.</p>
       )}
     </div>
   );
